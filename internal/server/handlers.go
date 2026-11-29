@@ -186,6 +186,19 @@ func (s *Server) noteFreeLineBilled(entry *store.Entry, view map[string]any) {
 	if entry.WebParams != nil {
 		tier = jsonx.String(entry.WebParams["tier"])
 	}
+	// 只报警不动手等于每天白送钱：按"提交时间 vs 上次轮换"决定轮换设备标识还是
+	// 冷却到额度重置（判据见 pool.NoteFreeLineBilled）。stale 表示这条是换标识
+	// 之前提交的在途任务，扣费属于旧额度，属预期。
+	action := ""
+	if s.pool != nil && entry.Account != "" {
+		a, err := s.pool.NoteFreeLineBilled(entry.Account, entry.SubmittedAtMs)
+		if err != nil {
+			action = "error:" + err.Error()
+			s.log.Warn("free-line remediation failed", "task", entry.ID, "account", entry.Account, "err", err.Error())
+		} else {
+			action = a
+		}
+	}
 	s.log.Warn("free-window request was billed by upstream — free quota exhausted on this account/device, "+
 		"or the site narrowed its free window",
 		"marker", "free_line_billed",
@@ -196,6 +209,7 @@ func (s *Server) noteFreeLineBilled(entry *store.Entry, view map[string]any) {
 		"resolution", entry.Effective["resolution"],
 		"duration", entry.Effective["duration"],
 		"tier", tier,
+		"action", action,
 		"usage", usage,
 	)
 }

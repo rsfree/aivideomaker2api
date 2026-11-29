@@ -90,6 +90,18 @@ type State struct {
 	// QuotaRotations 是"因额度耗尽而轮换设备标识"的累计次数。
 	// 它连续增长说明该号的额度已被压到很低，运营该考虑换号而不是继续轮换。
 	QuotaRotations int `json:"quota_rotations,omitempty"`
+	// LastRotateMs 是最近一次"因额度轮换设备标识"的时间（毫秒）。
+	//
+	// 判据必须落在**任务的提交时间**上，而不是墙钟窗口：一条任务从提交到终态要
+	// 几十秒到几分钟，用"换标识后 N 分钟内忽略"会把旧标识的在途任务误判成
+	// "新标识仍被扣"。submittedAt <= LastRotateMs ⇒ 它用的是旧标识，忽略即可。
+	LastRotateMs int64 `json:"last_rotate_ms,omitempty"`
+	// SubmitsSinceRotate 是轮换后成功提交的任务数。
+	//
+	// 轮换的意义是"换一份免费额度"（实测额度记在 visitorId 上，约 28 单/日）。
+	// 若新标识下只提交了个位数就又被扣费，说明额度墙不在设备维度上 —— 继续轮换
+	// 只会持续被扣，应改为冷却。阈值见 freeLineMinFreeSubmits。
+	SubmitsSinceRotate int `json:"submits_since_rotate,omitempty"`
 }
 
 // Options 是池的构造参数。
@@ -663,6 +675,8 @@ func (p *Pool) ReportSuccess(name string) {
 	// 提交成功是"这个号现在能过闸门"的最强证据 ⇒ 立刻解除闸门标记。
 	acc.state.Captcha = false
 	acc.state.CaptchaUntilMs = 0
+	// 计数用于判断"换设备标识有没有换来免费额度"（见 NoteFreeLineBilled）。
+	acc.state.SubmitsSinceRotate++
 	acc.mu.Unlock()
 }
 
@@ -743,14 +757,80 @@ func (p *Pool) RotateVisitorID(name string) (string, error) {
 	acc.state.CooldownUntil = 0
 	acc.state.QuotaHits = 0
 	acc.state.LastError = ""
+	acc.state.LastRotateMs = time.Now().UnixMilli()
+	acc.state.SubmitsSinceRotate = 0
 	acc.mu.Unlock()
 	p.saveState()
 	p.logf("[pool] 账号 %s 轮换设备标识 → %s（累计第 %d 次）", name, id, rotations)
 	return id, nil
 }
 
-// Thaw 手动"解冻"一个账号：清掉冷却 / 闸门 / 失败计数，并换一个新的设备标识。
+// freeLineMinFreeSubmits 是"一次设备轮换至少该换来的免费提交数"。
 //
+// 站点实测免费额度约 28 单/设备/日（2026-11-26 归因）。取 8 是**保守下限**：
+// 只用来识别"轮换明显没换来额度"，不是精确阈值。低于它又再次被扣费，说明额度墙
+// 不在设备维度上（站点按账号计量），继续轮换只会持续被扣。
+const freeLineMinFreeSubmits = 8
+
+// NoteFreeLineBilled 处理"预测免费却被上游扣费"的终态事件（计费红线）。
+//
+// 判据全部落在**事实**上，不用墙钟窗口 —— 一条任务从提交到终态要几十秒到几分钟，
+// 用"换标识后 N 分钟内忽略"会把旧标识的在途任务误判成"新标识仍被扣"：
+//   - submittedAt <= LastRotateMs：这条用的是换标识之前的设备 ⇒ 扣费属于旧额度，
+//     忽略（"stale"）；
+//   - 否则看轮换后成功提交了多少单：不足 freeLineMinFreeSubmits ⇒ 轮换没换来额度，
+//     改为冷却到 UTC 额度重置（"cooldown"）；
+//   - 其余：轮换设备标识，换一份新额度（"rotated"）。
+//
+// 为什么不无条件轮换：轮换会让站点多一份设备画像；一旦站点改成按账号计量，
+// 无限轮换只会把"这个号今天不该再用"掩盖成"一直在换马甲"，钱照扣。
+func (p *Pool) NoteFreeLineBilled(name string, submittedAtMs int64) (string, error) {
+	acc, ok := p.Account(name)
+	if !ok {
+		return "", fmt.Errorf("account %s not found", name)
+	}
+
+	acc.mu.RLock()
+	lastRotate := acc.state.LastRotateMs
+	sinceRotate := acc.state.SubmitsSinceRotate
+	acc.mu.RUnlock()
+
+	if lastRotate > 0 {
+		if submittedAtMs > 0 && submittedAtMs <= lastRotate {
+			return "stale", nil
+		}
+		if sinceRotate < freeLineMinFreeSubmits {
+			until := untilUTCReset(time.Now())
+			acc.mu.Lock()
+			acc.state.QuotaHits++
+			acc.state.CooldownUntil = until.UnixMilli()
+			acc.state.LastError = "免费额度按账号计量：换设备标识后仍被扣费，冷却至额度重置"
+			hits := acc.state.QuotaHits
+			acc.mu.Unlock()
+			p.saveState()
+			p.logf("[pool] 账号 %s 换设备标识后仅提交 %d 单又被扣费 ⇒ 轮换无效，冷却至 %s（第 %d 次）",
+				name, sinceRotate, until.Format(time.RFC3339), hits)
+			return "cooldown", nil
+		}
+	}
+
+	if _, err := p.RotateVisitorID(name); err != nil {
+		return "", err
+	}
+	return "rotated", nil
+}
+
+// untilUTCReset 返回"站点额度重置时刻"（UTC 次日零点）作为冷却终点，
+// 保底 15 分钟 —— 离零点只剩几分钟时，"刚标记就到期"等于没有冷却。
+func untilUTCReset(now time.Time) time.Time {
+	until := utcMidnightAfter(now)
+	if floor := now.Add(15 * time.Minute); until.Before(floor) {
+		until = floor
+	}
+	return until
+}
+
+// Thaw 手动"解冻"一个账号：清掉冷却 / 闸门 / 失败计数，并换一个新的设备标识。//
 // 为什么解冻**必须**连带轮换 visitorId：额度记在标识上（实测），只清冷却会立刻
 // 再撞同一堵墙 —— 按钮看起来点了、实际没用。解冻的语义就是"给它一份新的可用额度"，
 // 所以两件事必须一起做。
@@ -775,6 +855,8 @@ func (p *Pool) Thaw(name string) (string, error) {
 	acc.state.QuotaHits = 0
 	acc.state.FailCount = 0
 	acc.state.LastError = ""
+	acc.state.LastRotateMs = time.Now().UnixMilli()
+	acc.state.SubmitsSinceRotate = 0
 	acc.mu.Unlock()
 	p.saveState()
 	p.logf("[pool] 账号 %s 手动解冻 ⇒ 新设备标识 %s", name, id)

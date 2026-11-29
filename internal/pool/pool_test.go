@@ -884,3 +884,82 @@ func TestAcquireSpreadsConcurrentRequests(t *testing.T) {
 		}
 	}
 }
+
+// 计费红线的自动处置：扣费事件必须按"提交时间 vs 上次轮换"分流，
+// 而不是无条件轮换 —— 无条件轮换会把"这个号今天不该再用"掩盖成"一直在换马甲"。
+func TestNoteFreeLineBilledRotatesThenCoolsDown(t *testing.T) {
+	dir := t.TempDir()
+	p := newTestPool(t, dir, "acc1")
+	acc, ok := p.Account("acc1")
+	if !ok {
+		t.Fatal("account missing")
+	}
+	before := acc.Client.VisitorID()
+
+	// 首次扣费：没有轮换历史 ⇒ 直接轮换。
+	action, err := p.NoteFreeLineBilled("acc1", time.Now().UnixMilli())
+	if err != nil {
+		t.Fatalf("NoteFreeLineBilled: %v", err)
+	}
+	if action != "rotated" {
+		t.Fatalf("first action = %q, want rotated", action)
+	}
+	rotated := acc.Client.VisitorID()
+	if rotated == before {
+		t.Fatal("visitor id did not change on rotate")
+	}
+	// 必须落盘：否则重启后又回到已经耗尽的设备标识上。
+	raw, err := os.ReadFile(filepath.Join(dir, "acc1.json"))
+	if err != nil {
+		t.Fatalf("read spec: %v", err)
+	}
+	if !strings.Contains(string(raw), rotated) {
+		t.Error("rotated visitor id was not persisted to the account file")
+	}
+
+	// 旧标识下的在途任务（提交早于轮换）⇒ stale，不轮换也不冷却。
+	acc.mu.RLock()
+	lastRotate := acc.state.LastRotateMs
+	acc.mu.RUnlock()
+	action, err = p.NoteFreeLineBilled("acc1", lastRotate-1)
+	if err != nil {
+		t.Fatalf("stale NoteFreeLineBilled: %v", err)
+	}
+	if action != "stale" {
+		t.Fatalf("in-flight action = %q, want stale", action)
+	}
+	if acc.Client.VisitorID() != rotated {
+		t.Error("stale event must not rotate the visitor id")
+	}
+
+	// 新标识下只成功提交 1 单又被扣 ⇒ 轮换没换来额度 ⇒ 冷却到额度重置。
+	p.ReportSuccess("acc1")
+	action, err = p.NoteFreeLineBilled("acc1", lastRotate+1)
+	if err != nil {
+		t.Fatalf("ineffective NoteFreeLineBilled: %v", err)
+	}
+	if action != "cooldown" {
+		t.Fatalf("ineffective rotation action = %q, want cooldown", action)
+	}
+	acc.mu.RLock()
+	cooldown := acc.state.CooldownUntil
+	acc.mu.RUnlock()
+	if cooldown <= time.Now().UnixMilli() {
+		t.Errorf("cooldown = %d, want in the future", cooldown)
+	}
+
+	// 冷却解除且提交量足够 ⇒ 回到轮换（不是一次判死）。
+	acc.mu.Lock()
+	acc.state.CooldownUntil = 0
+	acc.mu.Unlock()
+	for i := 0; i < freeLineMinFreeSubmits; i++ {
+		p.ReportSuccess("acc1")
+	}
+	action, err = p.NoteFreeLineBilled("acc1", lastRotate+1)
+	if err != nil {
+		t.Fatalf("second rotate: %v", err)
+	}
+	if action != "rotated" {
+		t.Fatalf("action after enough submits = %q, want rotated", action)
+	}
+}

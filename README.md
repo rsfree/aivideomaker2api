@@ -114,6 +114,14 @@
 
 - 服务日志：`marker=free_line_billed`，带账号、分辨率、时长、tier、上游任务号；
 - Prometheus：`aivm_free_line_billed_total`（**非零即异常**，比 `aivm_tasks_charged` 更早暴露口径失准）。
+- **自动处置**（`action` 字段，见 `pool.NoteFreeLineBilled`）：只报警不动手等于每天白送钱。
+  命中时按「任务提交时间 vs 上次轮换」分流：
+  - `rotated`：换一份新设备标识（额度记在 visitorId 上，换标识 = 换额度），并落盘；
+  - `stale`：这条任务提交于上次轮换之前 ⇒ 扣的是旧额度的钱，忽略（否则会把在途任务
+    误判成"新标识仍被扣"）；
+  - `cooldown`：新标识下成功提交不足 8 单就又被扣 ⇒ 额度墙不在设备维度上，轮换无效，
+    冷却到 UTC 额度重置（继续轮换只会持续被扣）。面板上显示为 `last_error`
+    「免费额度按账号计量…」。
 
 反向情况（`effective.billed=true` 且 `paid=true`，即调用方主动选了付费档）不刷这条日志 ——
 那是预期内的花费，不是异动。
