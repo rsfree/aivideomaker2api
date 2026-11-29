@@ -180,6 +180,20 @@ func TestFreeLineBilledMarker(t *testing.T) {
 	if got := h.server.freeLineBilled.Load(); got != 1 {
 		t.Errorf("freeLineBilled = %d after a free task, want 1", got)
 	}
+
+	// 带视频参考输入的任务在上游**本来就是付费能力**（实测 paid 与该输入 100% 重合），
+	// 不属于"免费窗口被打破"，不该计数，更不该触发设备标识轮换。
+	videoEntry := &store.Entry{
+		ID: "t-3", TaskID: "up-3", Account: "acc1", Model: "minimaxH3",
+		Effective: map[string]any{"billed": false, "resolution": "720p", "duration": 8},
+		WebParams: map[string]any{"tier": "turbo", "referenceVideoUrl": "https://cdn.example/ref.mp4"},
+	}
+	h.server.noteFreeLineBilled(videoEntry, map[string]any{
+		"usage": map[string]any{"paid": true, "credits": 0},
+	})
+	if got := h.server.freeLineBilled.Load(); got != 1 {
+		t.Errorf("freeLineBilled = %d after a video-reference task, want 1 (expected paid, not a drift)", got)
+	}
 }
 
 func str(v any) string { s, _ := v.(string); return s }

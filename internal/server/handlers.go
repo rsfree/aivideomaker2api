@@ -171,6 +171,13 @@ func (s *Server) noteFreeLineBilled(entry *store.Entry, view map[string]any) {
 	if terminalStatus[entry.Status] {
 		return
 	}
+	// 视频参考输入（video-to-video）在上游是**付费能力**，不是"免费窗口被打破"：
+	// 2026-11-29 实测 249 条任务里 `paid=true` 与"带 video_url 输入"完全重合
+	// （16/16 对 0/233），与条数、分辨率、时段都无关。把这类任务算进红线会让
+	// 计数器天天报警，还会触发一次毫无意义的设备标识轮换。
+	if entry.WebParams != nil && jsonx.String(entry.WebParams["referenceVideoUrl"]) != "" {
+		return
+	}
 	usage := jsonx.Map(view["usage"])
 	if usage == nil {
 		return
