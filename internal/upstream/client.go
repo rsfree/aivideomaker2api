@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rsfree/aivideomaker2api/internal/apierr"
@@ -31,11 +32,12 @@ var Success = map[string]bool{"succeed": true, "success": true, "completed": tru
 
 // Client 是网页端会话客户端。Cookie 至少要有 auth_session。
 type Client struct {
-	cfg    Config
-	http   *http.Client
-	probe  *http.Client
-	mu     sync.Mutex
-	userID string
+	cfg           Config
+	http          *http.Client
+	mediaFallback *http.Client
+	probe         *http.Client
+	mu            sync.Mutex
+	userID        string
 
 	// visitorID 是**设备标识**，站点的免费额度按它计量（实测：同一账号同一时刻，
 	// 换一个 32 位 hex 就能建出任务，用默认值则 429 MINIMAX_H3_FREE_DAILY_LIMIT）。
@@ -69,17 +71,23 @@ func New(cfg Config) (*Client, error) {
 		logf = func(string, ...any) {}
 	}
 	return &Client{
-		cfg:       cfg,
-		http:      httpClient,
-		probe:     newProbeClient(cfg, httpClient),
-		userID:    strings.TrimSpace(cfg.UserID),
-		visitorID: cfg.VisitorID,
-		logf:      logf,
+		cfg:           cfg,
+		http:          httpClient,
+		mediaFallback: newMediaFallbackClient(httpClient),
+		probe:         newProbeClient(cfg, httpClient),
+		userID:        strings.TrimSpace(cfg.UserID),
+		visitorID:     cfg.VisitorID,
+		logf:          logf,
 	}, nil
 }
 
 // Close 释放连接。
-func (c *Client) Close() { c.http.CloseIdleConnections() }
+func (c *Client) Close() {
+	c.http.CloseIdleConnections()
+	if c.mediaFallback != nil && c.mediaFallback != c.http {
+		c.mediaFallback.CloseIdleConnections()
+	}
+}
 
 // VisitorID 返回当前设备标识。
 //
@@ -1096,11 +1104,25 @@ type MediaUpload struct {
 //
 // 🔴 不能用"一把读空"：一个"稳定地慢"（每 50 秒吐几个字节）的链接能一直拖着，而调用方
 // 的超时早就到了 —— 调用方看到"超时"，我们却还在跑，甚至接着把任务提交出去（那一步计费）。
+//
+// 每次尝试内部都做**对冲（hedged request）**：主请求在 media_hedge_delay 内没收到响应头，
+// 就立刻并行发起一路走独立 HTTP/1.1 新连接的备用请求，先成功者胜出。
+// 生产实测（2026-12）：EdgeOne 个别边缘节点 TCP/TLS 握手能成，但响应头永远不来，
+// 一直卡到 media_fetch_timeout（30s）—— 一次创建最多 7 个媒体项并行转存，一个卡死
+// 就把整条请求拖满 30s。对冲把这 30s 压到 hedgeDelay + 正常下载耗时（百毫秒级）。
 func (c *Client) FetchMedia(ctx context.Context, sourceURL string, budget *Budget) ([]byte, error) {
 	attempts := 1 + maxInt(0, c.cfg.MediaRetries)
 	var last error
 	for attempt := 0; attempt < attempts; attempt++ {
-		buf, err := c.fetchMediaOnce(ctx, sourceURL, budget)
+		// 首轮主路走账号客户端，备用路走独立的 HTTP/1.1 新连接客户端。
+		// 上一轮传输失败后，后续轮次反过来主路走备用客户端 —— 原 HTTP/2 连接池
+		// 可能还握着一条坏连接，不该继续拿它赌第一发。
+		// GET 参考文件是幂等操作，多路并发没有重复扣费风险。
+		primary, secondary := c.http, c.mediaFallback
+		if attempt > 0 && c.mediaFallback != nil {
+			primary, secondary = c.mediaFallback, c.http
+		}
+		buf, err := c.fetchMediaAttempt(ctx, sourceURL, budget, primary, secondary)
 		if err == nil {
 			return buf, nil
 		}
@@ -1119,7 +1141,99 @@ func (c *Client) FetchMedia(ctx context.Context, sourceURL string, budget *Budge
 	return nil, last
 }
 
-func (c *Client) fetchMediaOnce(ctx context.Context, sourceURL string, budget *Budget) ([]byte, error) {
+// fetchMediaAttempt 是一次带对冲的下载尝试。
+//
+// 主请求在 hedgeDelay 内没有收到响应头（甚至可能还没建连）⇒ 判定它卡住了，
+// 并行发起备用请求。谁先完整成功用谁；另一路被取消。
+// 正常路径（响应头几十毫秒就回来）不会发出第二个请求。
+//
+// 错误处理：
+//   - 决定性错误（4xx/5xx、文件过大……Transport 为空）立即返回，不等也不重试；
+//   - 传输层错误（超时、断连）：若另一路还在途就等它；否则交给外层重试循环。
+func (c *Client) fetchMediaAttempt(ctx context.Context, sourceURL string, budget *Budget,
+	primary, secondary *http.Client) ([]byte, error) {
+
+	attemptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	results := make(chan fetchResult, 2)
+	var launched, finished int32
+	var hedged atomic.Bool
+
+	// headersSeen 在主请求拿到响应头（或连接失败）时关闭 —— 它已经有回音，
+	// 不需要（也不应该）再对冲。
+	headersSeen := make(chan struct{})
+	var headersOnce sync.Once
+	signalHeaders := func() { headersOnce.Do(func() { close(headersSeen) }) }
+
+	atomic.AddInt32(&launched, 1)
+	go func() {
+		buf, err := c.fetchMediaOnce(attemptCtx, sourceURL, budget, primary, signalHeaders)
+		atomic.AddInt32(&finished, 1)
+		results <- fetchResult{buf: buf, err: err}
+	}()
+
+	if secondary != nil && secondary != primary && c.cfg.MediaHedgeDelay > 0 {
+		timer := time.AfterFunc(c.cfg.MediaHedgeDelay, func() {
+			select {
+			case <-headersSeen:
+				return // 主请求已有回音，不需要对冲
+			default:
+			}
+			select {
+			case <-attemptCtx.Done():
+				return
+			default:
+			}
+			hedged.Store(true)
+			atomic.AddInt32(&launched, 1)
+			if c.logf != nil {
+				c.logf("media fetch hedged after %s without response headers: %s",
+					c.cfg.MediaHedgeDelay, clip(sourceURL, 120))
+			}
+			go func() {
+				buf, err := c.fetchMediaOnce(attemptCtx, sourceURL, budget, secondary, nil)
+				atomic.AddInt32(&finished, 1)
+				results <- fetchResult{buf: buf, err: err}
+			}()
+		})
+		defer timer.Stop()
+	}
+
+	var lastErr error
+	for {
+		r := <-results
+		if r.err == nil {
+			cancel()
+			if hedged.Load() {
+				// 对冲救场成功 ⇒ 主客户端很可能还握着一条刚卡死的空闲连接。
+				// 清掉它的空闲连接，避免下一次请求继续复用。
+				c.http.CloseIdleConnections()
+			}
+			return r.buf, nil
+		}
+		lastErr = r.err
+		ue, ok := r.err.(*apierr.UpstreamError)
+		if !ok || ue.Transport == "" {
+			// 决定性错误（链接 4xx/5xx、文件过大……）：立即返回，在途的另一路随 cancel 收掉。
+			cancel()
+			return nil, r.err
+		}
+		// 传输层失败：还有在途请求（对冲已发出但未返回）就等它；否则结束本次尝试。
+		if atomic.LoadInt32(&launched) <= atomic.LoadInt32(&finished) {
+			cancel()
+			return nil, lastErr
+		}
+	}
+}
+
+type fetchResult struct {
+	buf []byte
+	err error
+}
+
+func (c *Client) fetchMediaOnce(ctx context.Context, sourceURL string, budget *Budget,
+	client *http.Client, onHeaders func()) ([]byte, error) {
 	step, err := budget.stepTimeout(c.cfg.MediaFetchTimeout)
 	if err != nil {
 		return nil, err
@@ -1130,7 +1244,11 @@ func (c *Client) fetchMediaOnce(ctx context.Context, sourceURL string, budget *B
 	if err != nil {
 		return nil, apierr.NewUpstream("download", "bad media url: "+err.Error(), "", 0)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
+	if onHeaders != nil {
+		// 无论成功还是连接失败，Do 返回就说明这一路已经有回音了。
+		onHeaders()
+	}
 	if err != nil {
 		name, _ := classifyTransport(err)
 		return nil, &apierr.UpstreamError{

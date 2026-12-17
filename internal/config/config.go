@@ -169,6 +169,7 @@ type UpstreamConfig struct {
 	VisitorID    string   `json:"visitor_id"`
 
 	MediaFetchTimeout Duration `json:"media_fetch_timeout"`
+	MediaHedgeDelay   Duration `json:"media_hedge_delay"`
 	MediaRehostBudget Duration `json:"media_rehost_budget"`
 	MediaRetries      int      `json:"media_retries"`
 	RehostWorkers     int      `json:"rehost_workers"`
@@ -234,7 +235,7 @@ func Default() Config {
 			RuntimeBackoff: Duration(10 * time.Second),
 		},
 		Queue:    QueueConfig{AcquireTimeout: Duration(600 * time.Second), PollInterval: Duration(10 * time.Second), WatchTimeout: Duration(3600 * time.Second)},
-		Upstream: UpstreamConfig{Timeout: Duration(120 * time.Second), ProbeTimeout: Duration(8 * time.Second), TrustEnv: true, MediaFetchTimeout: Duration(30 * time.Second), MediaRehostBudget: Duration(120 * time.Second), MediaRetries: 2, RehostWorkers: 7, CaptchaProbeTTL: Duration(5 * time.Second), MediaReadTimeout: Duration(60 * time.Second)},
+		Upstream: UpstreamConfig{Timeout: Duration(120 * time.Second), ProbeTimeout: Duration(8 * time.Second), TrustEnv: true, MediaFetchTimeout: Duration(30 * time.Second), MediaHedgeDelay: Duration(2 * time.Second), MediaRehostBudget: Duration(120 * time.Second), MediaRetries: 2, RehostWorkers: 7, CaptchaProbeTTL: Duration(5 * time.Second), MediaReadTimeout: Duration(60 * time.Second)},
 		Minter:   MinterConfig{Timeout: Duration(25 * time.Second), Retries: 1, Reserve: 8},
 		Official: OfficialConfig{BaseURL: "https://aivideomaker.ai", Timeout: Duration(60 * time.Second)},
 		Pool:     PoolConfig{ProbeInterval: Duration(300 * time.Second)},

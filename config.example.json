@@ -43,13 +43,14 @@
     "watch_timeout": "3600s"
   },
   "upstream": {
-    "_comment": "timeout 是 tRPC 单次调用超时（含 create，上游排队时可能要一分钟以上）。media_fetch_timeout 是取单个参考文件的预算；media_rehost_budget 是**整个转存阶段**的总预算（一次创建最多 7 个媒体项）。trust_env=false 时忽略 HTTP_PROXY（对回环上游自测必须关，否则请求会被代理拐走）。",
+    "_comment": "timeout 是 tRPC 单次调用超时（含 create，上游排队时可能要一分钟以上）。media_fetch_timeout 是取单个参考文件的预算；media_hedge_delay 是对冲延迟：主请求超过它还没收到响应头，就并行发一个走独立 HTTP/1.1 新连接的备用请求，先成功者胜出（专治 CDN 边缘节点握手成功但响应头卡死）；media_rehost_budget 是**整个转存阶段**的总预算（一次创建最多 7 个媒体项）。trust_env=false 时忽略 HTTP_PROXY（对回环上游自测必须关，否则请求会被代理拐走）。",
     "timeout": "120s",
     "probe_timeout": "8s",
     "trust_env": true,
     "user_id": "",
     "visitor_id": "",
     "media_fetch_timeout": "30s",
+    "media_hedge_delay": "2s",
     "media_rehost_budget": "120s",
     "media_retries": 2,
     "rehost_workers": 7,

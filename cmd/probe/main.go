@@ -51,6 +51,7 @@ func main() {
 			TrustEnv:          cfg.Upstream.TrustEnv,
 			MediaRetries:      cfg.Upstream.MediaRetries,
 			MediaFetchTimeout: cfg.Upstream.MediaFetchTimeout.Get(),
+			MediaHedgeDelay:   cfg.Upstream.MediaHedgeDelay.Get(),
 			CaptchaProbeTTL:   cfg.Upstream.CaptchaProbeTTL.Get(),
 		},
 	}, func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) })

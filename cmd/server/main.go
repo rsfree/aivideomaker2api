@@ -111,6 +111,7 @@ func main() {
 			SubmitRetryBackoff: cfg.Submit.RetryBackoff.Get(),
 			MediaRetries:       cfg.Upstream.MediaRetries,
 			MediaFetchTimeout:  cfg.Upstream.MediaFetchTimeout.Get(),
+			MediaHedgeDelay:    cfg.Upstream.MediaHedgeDelay.Get(),
 			CaptchaProbeTTL:    cfg.Upstream.CaptchaProbeTTL.Get(),
 			Minter:             minter,
 		},

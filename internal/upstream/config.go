@@ -62,7 +62,11 @@ type Config struct {
 	SubmitRetryBackoff time.Duration
 	MediaRetries       int
 	MediaFetchTimeout  time.Duration
-	CaptchaProbeTTL    time.Duration
+	// MediaHedgeDelay 是对冲延迟：主请求过了这么久还没收到响应头，就并行发一个
+	// 备用请求（独立 HTTP/1.1 新连接）。默认 2s —— 正常下载的响应头远小于它，
+	// 而卡死的连接会一直不动，等到 media_fetch_timeout（30s）太久了。
+	MediaHedgeDelay time.Duration
+	CaptchaProbeTTL time.Duration
 
 	Minter *Minter
 
@@ -88,6 +92,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MediaFetchTimeout <= 0 {
 		c.MediaFetchTimeout = 30 * time.Second
+	}
+	if c.MediaHedgeDelay <= 0 {
+		c.MediaHedgeDelay = 2 * time.Second
 	}
 	return c
 }
@@ -120,6 +127,43 @@ func newProbeClient(cfg Config, parent *http.Client) *http.Client {
 	transport, _ := parent.Transport.(*http.Transport)
 	clone := transport.Clone()
 	return &http.Client{Transport: clone, Timeout: cfg.ProbeTimeout}
+}
+
+// newMediaFallbackClient 是参考文件下载失败后的备用客户端。
+//
+// 关键不是“再要一个 client”，而是**换一个连接池并禁用 HTTP/2**：复用原连接池重试，
+// 可能连续命中同一条已经卡死的 HTTP/2 流/连接。备用 transport 关闭 keep-alive，确保每次
+// 重试都是全新的 TCP + TLS 连接；GET 参考文件是幂等操作，这样做不会产生副作用。
+func newMediaFallbackClient(parent *http.Client) *http.Client {
+	if parent == nil {
+		return nil
+	}
+	transport, ok := parent.Transport.(*http.Transport)
+	if !ok || transport == nil {
+		return parent
+	}
+	// 不能只用 Transport.Clone：新版 Go 还会复制内部 Protocols/TLSNextProto，
+	// 随后再置 ForceAttemptHTTP2=false 仍可能继续协商 h2。这里显式重建最小 transport，
+	// 保证重试连接**只走 HTTP/1.1**，同时沿用原客户端的代理、拨号与 TLS 配置。
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if transport.TLSClientConfig != nil {
+		tlsConfig = transport.TLSClientConfig.Clone()
+	}
+	tlsConfig.NextProtos = []string{"http/1.1"}
+	clone := &http.Transport{
+		Proxy:                  transport.Proxy,
+		DialContext:            transport.DialContext,
+		TLSClientConfig:        tlsConfig,
+		TLSHandshakeTimeout:    transport.TLSHandshakeTimeout,
+		ExpectContinueTimeout:  transport.ExpectContinueTimeout,
+		ResponseHeaderTimeout:  transport.ResponseHeaderTimeout,
+		MaxIdleConns:           transport.MaxIdleConns,
+		MaxIdleConnsPerHost:    transport.MaxIdleConnsPerHost,
+		IdleConnTimeout:        transport.IdleConnTimeout,
+		MaxResponseHeaderBytes: transport.MaxResponseHeaderBytes,
+		DisableKeepAlives:      true,
+	}
+	return &http.Client{Transport: clone, Timeout: parent.Timeout}
 }
 
 // ParamError / UpstreamError 是错误边界的别名，便于本包内部直接构造。

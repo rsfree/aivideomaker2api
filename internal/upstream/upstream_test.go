@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -108,6 +109,160 @@ func (fs *fakeSite) client(t *testing.T, mutate func(*Config)) *Client {
 	}
 	t.Cleanup(client.Close)
 	return client
+}
+
+func TestFetchMediaRetriesWithFreshHTTP1Connection(t *testing.T) {
+	var mu sync.Mutex
+	var protos []int
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		protos = append(protos, r.ProtoMajor)
+		mu.Unlock()
+		if r.ProtoMajor == 2 {
+			// 模拟 EdgeOne 卡死：TCP/TLS 和 HTTP/2 都已建立，但始终不返回响应头。
+			<-r.Context().Done()
+			return
+		}
+		_, _ = w.Write([]byte("reference-image"))
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	primary := server.Client()
+	primary.Timeout = time.Second
+	client := &Client{
+		// MediaHedgeDelay=0 ⇒ 该用例只验证"超时后重试改走全新 HTTP/1.1 连接"的旧路径。
+		cfg:           Config{MediaRetries: 1, MediaFetchTimeout: 200 * time.Millisecond},
+		http:          primary,
+		mediaFallback: newMediaFallbackClient(primary),
+	}
+	t.Cleanup(client.Close)
+
+	buf, err := client.FetchMedia(context.Background(), server.URL, NewBudget(2*time.Second))
+	if err != nil {
+		t.Fatalf("FetchMedia: %v", err)
+	}
+	if string(buf) != "reference-image" {
+		t.Fatalf("body = %q", buf)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(protos) != 2 || protos[0] != 2 || protos[1] != 1 {
+		t.Fatalf("protocols = %v, want [2 1] (HTTP/2 timeout must fall back to fresh HTTP/1.1)", protos)
+	}
+}
+
+// 主路（HTTP/2）响应头卡死时，不该干等 media_fetch_timeout：hedgeDelay 一到就用
+// 独立 HTTP/1.1 新连接并行下载，成功即返回，总耗时 ≈ hedgeDelay + 正常耗时。
+func TestFetchMediaHedgesStalledHTTP2(t *testing.T) {
+	var mu sync.Mutex
+	var protos []int
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		protos = append(protos, r.ProtoMajor)
+		mu.Unlock()
+		if r.ProtoMajor == 2 {
+			// 模拟 EdgeOne 卡死：TCP/TLS 和 HTTP/2 都已建立，但始终不返回响应头。
+			<-r.Context().Done()
+			return
+		}
+		_, _ = w.Write([]byte("reference-image"))
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	primary := server.Client()
+	primary.Timeout = 10 * time.Second
+	client := &Client{
+		cfg: Config{
+			MediaRetries:      0,
+			MediaFetchTimeout: 5 * time.Second,
+			MediaHedgeDelay:   100 * time.Millisecond,
+		},
+		http:          primary,
+		mediaFallback: newMediaFallbackClient(primary),
+	}
+	t.Cleanup(client.Close)
+
+	start := time.Now()
+	buf, err := client.FetchMedia(context.Background(), server.URL, NewBudget(3*time.Second))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("FetchMedia: %v", err)
+	}
+	if string(buf) != "reference-image" {
+		t.Fatalf("body = %q", buf)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("elapsed = %s, want hedge to finish well before media_fetch_timeout (5s)", elapsed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(protos) != 2 || protos[0] != 2 || protos[1] != 1 {
+		t.Fatalf("protocols = %v, want [2 1]", protos)
+	}
+}
+
+// 正常路径（响应头很快回来）不应该多发一个对冲请求 —— 对冲只在卡住时发生。
+func TestFetchMediaHealthyRequestDoesNotHedge(t *testing.T) {
+	var hits int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	primary := server.Client()
+	client := &Client{
+		cfg: Config{
+			MediaRetries:      2,
+			MediaFetchTimeout: 5 * time.Second,
+			MediaHedgeDelay:   50 * time.Millisecond,
+		},
+		http:          primary,
+		mediaFallback: newMediaFallbackClient(primary),
+	}
+	t.Cleanup(client.Close)
+
+	buf, err := client.FetchMedia(context.Background(), server.URL, NewBudget(3*time.Second))
+	if err != nil || string(buf) != "ok" {
+		t.Fatalf("FetchMedia = %q, %v", buf, err)
+	}
+	time.Sleep(150 * time.Millisecond) // 越过 hedge 窗口，确认没有多余的请求
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("hits = %d, want 1 (a healthy fetch must not fire a hedge)", got)
+	}
+}
+
+// 4xx 是决定性错误：不重试、不对冲、只请求一次。
+func TestFetchMediaDecisiveErrorSkipsRetryAndHedge(t *testing.T) {
+	var hits int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		http.Error(w, "nope", http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+
+	primary := server.Client()
+	client := &Client{
+		cfg:           Config{MediaRetries: 2, MediaFetchTimeout: 5 * time.Second, MediaHedgeDelay: 50 * time.Millisecond},
+		http:          primary,
+		mediaFallback: newMediaFallbackClient(primary),
+	}
+	t.Cleanup(client.Close)
+
+	_, err := client.FetchMedia(context.Background(), server.URL, NewBudget(3*time.Second))
+	ue, ok := err.(*apierr.UpstreamError)
+	if !ok || ue.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("err = %#v, want HTTP 404 upstream error", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("hits = %d, want 1 (a decisive error must not be retried or hedged)", got)
+	}
 }
 
 func TestCreateSendsWhitelistedBody(t *testing.T) {
