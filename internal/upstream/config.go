@@ -20,9 +20,11 @@
 package upstream
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/rsfree/aivideomaker2api/internal/apierr"
@@ -67,6 +69,10 @@ type Config struct {
 	// 而卡死的连接会一直不动，等到 media_fetch_timeout（30s）太久了。
 	MediaHedgeDelay time.Duration
 	CaptchaProbeTTL time.Duration
+
+	// MediaCache 是**跨账号共享**的参考文件缓存（见 mediacache.go）；nil = 不缓存。
+	// 指针语义：pool 每号复制一份 Config，但共享同一个缓存实例。
+	MediaCache *MediaCache
 
 	Minter *Minter
 
@@ -163,7 +169,53 @@ func newMediaFallbackClient(parent *http.Client) *http.Client {
 		MaxResponseHeaderBytes: transport.MaxResponseHeaderBytes,
 		DisableKeepAlives:      true,
 	}
+	if clone.DialContext != nil {
+		// 备用客户端每次连接都是新建（DisableKeepAlives）⇒ 正好可以按连接序号轮转
+		// 解析地址，让对冲/重试分散到不同的 anycast 边缘节点（见 rotatingDialer）。
+		clone.DialContext = rotatingDialer(clone.DialContext, nil)
+	}
 	return &http.Client{Transport: clone, Timeout: parent.Timeout}
+}
+
+// rotatingDialer 给"多地址 anycast 域名"的每次新建连接**换一个起点**。
+//
+// 为什么：参考图域名走腾讯 EdgeOne 的 anycast，DNS 解析出多个边缘地址；Go 默认拨号器
+// 每次都从排序后的第一个地址开始 —— 若那个地址对应的边缘正在抽风（回源超时 522），
+// 重试多少次、对冲多少路都撞在同一处。这里第 N 次连接从第 N 个地址起轮转，
+// 连接失败再顺序试其余地址（与默认拨号器的行为一致）。
+//
+// lookup 可注入（测试用）；nil = net.DefaultResolver.LookupIPAddr。
+func rotatingDialer(dial func(ctx context.Context, network, addr string) (net.Conn, error),
+	lookup func(ctx context.Context, host string) ([]net.IPAddr, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+
+	var counter atomic.Uint32
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return dial(ctx, network, addr)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			return dial(ctx, network, addr)
+		}
+		addrs, lerr := lookup(ctx, host)
+		if lerr != nil || len(addrs) <= 1 {
+			return dial(ctx, network, addr)
+		}
+		start := int(counter.Add(1)-1) % len(addrs)
+		var lastErr error
+		for i := 0; i < len(addrs); i++ {
+			ip := addrs[(start+i)%len(addrs)]
+			conn, derr := dial(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
 }
 
 // ParamError / UpstreamError 是错误边界的别名，便于本包内部直接构造。

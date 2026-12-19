@@ -175,6 +175,12 @@ type UpstreamConfig struct {
 	RehostWorkers     int      `json:"rehost_workers"`
 	CaptchaProbeTTL   Duration `json:"captcha_probe_ttl"`
 	MediaReadTimeout  Duration `json:"media_read_timeout"`
+
+	// 参考文件内存缓存（跨账号共享，见 upstream.MediaCache）。0 = 用默认值；
+	// 条目/字节上限 + TTL，缓存单件上限固定 8MiB（参考视频不缓存）。
+	MediaCacheEntries int      `json:"media_cache_entries"`
+	MediaCacheMaxMB   int      `json:"media_cache_max_mb"`
+	MediaCacheTTL     Duration `json:"media_cache_ttl"`
 }
 
 // OfficialConfig 是官方 REST API 的 key（在「设置 → API 密钥」里生成，形如 ak_…）。
@@ -235,7 +241,7 @@ func Default() Config {
 			RuntimeBackoff: Duration(10 * time.Second),
 		},
 		Queue:    QueueConfig{AcquireTimeout: Duration(600 * time.Second), PollInterval: Duration(10 * time.Second), WatchTimeout: Duration(3600 * time.Second)},
-		Upstream: UpstreamConfig{Timeout: Duration(120 * time.Second), ProbeTimeout: Duration(8 * time.Second), TrustEnv: true, MediaFetchTimeout: Duration(30 * time.Second), MediaHedgeDelay: Duration(2 * time.Second), MediaRehostBudget: Duration(120 * time.Second), MediaRetries: 2, RehostWorkers: 7, CaptchaProbeTTL: Duration(5 * time.Second), MediaReadTimeout: Duration(60 * time.Second)},
+		Upstream: UpstreamConfig{Timeout: Duration(120 * time.Second), ProbeTimeout: Duration(8 * time.Second), TrustEnv: true, MediaFetchTimeout: Duration(30 * time.Second), MediaHedgeDelay: Duration(2 * time.Second), MediaRehostBudget: Duration(120 * time.Second), MediaRetries: 2, RehostWorkers: 7, CaptchaProbeTTL: Duration(5 * time.Second), MediaReadTimeout: Duration(60 * time.Second), MediaCacheEntries: 128, MediaCacheMaxMB: 64, MediaCacheTTL: Duration(time.Hour)},
 		Minter:   MinterConfig{Timeout: Duration(25 * time.Second), Retries: 1, Reserve: 8},
 		Official: OfficialConfig{BaseURL: "https://aivideomaker.ai", Timeout: Duration(60 * time.Second)},
 		Pool:     PoolConfig{ProbeInterval: Duration(300 * time.Second)},

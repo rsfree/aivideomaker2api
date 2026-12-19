@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -348,6 +349,119 @@ func TestFetchMediaExhausted522KeepsTransientClassification(t *testing.T) {
 	ue, ok := err.(*apierr.UpstreamError)
 	if !ok || ue.HTTPStatus != 522 || ue.Transport != transportUpstreamStatus {
 		t.Fatalf("err = %#v, want UpstreamError{HTTPStatus:522, Transport:%q}", err, transportUpstreamStatus)
+	}
+}
+
+// 同一个参考 URL 在 TTL 内第二次拉取必须直接命中内存缓存，不再打网络。
+// 生产统计 71% 的媒体引用落在被复用过的 URL 上 —— 这条路径能把跨境 CDN 暴露面砍掉大半。
+func TestFetchMediaServesRepeatFromCache(t *testing.T) {
+	var hits int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		_, _ = w.Write([]byte("cached-bytes"))
+	}))
+	t.Cleanup(server.Close)
+
+	cache := NewMediaCache(8, 1<<20, time.Minute, 1<<20)
+	primary := server.Client()
+	client := &Client{
+		cfg:           Config{MediaRetries: 0, MediaFetchTimeout: 2 * time.Second, MediaHedgeDelay: 50 * time.Millisecond, MediaCache: cache},
+		http:          primary,
+		mediaFallback: newMediaFallbackClient(primary),
+	}
+	t.Cleanup(client.Close)
+
+	for i := 0; i < 3; i++ {
+		buf, err := client.FetchMedia(context.Background(), server.URL, NewBudget(2*time.Second))
+		if err != nil || string(buf) != "cached-bytes" {
+			t.Fatalf("FetchMedia #%d = %q, %v", i, buf, err)
+		}
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("server hits = %d, want 1 (repeats must be served from the media cache)", got)
+	}
+	if _, _, ch, _ := cache.Stats(); ch != 2 {
+		t.Fatalf("cache hits = %d, want 2", ch)
+	}
+}
+
+// 失败的结果不能进缓存 —— 否则瞬态 404/522 会被 TTL 放大成持续失败。
+func TestFetchMediaDoesNotCacheFailures(t *testing.T) {
+	var hits int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&hits, 1) == 1 {
+			w.WriteHeader(522)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(server.Close)
+
+	cache := NewMediaCache(8, 1<<20, time.Minute, 1<<20)
+	primary := server.Client()
+	client := &Client{
+		cfg:           Config{MediaRetries: 1, MediaFetchTimeout: time.Second, MediaHedgeDelay: 5 * time.Millisecond, MediaCache: cache},
+		http:          primary,
+		mediaFallback: newMediaFallbackClient(primary),
+	}
+	t.Cleanup(client.Close)
+
+	buf, err := client.FetchMedia(context.Background(), server.URL, NewBudget(3*time.Second))
+	if err != nil || string(buf) != "ok" {
+		t.Fatalf("FetchMedia = %q, %v; want ok after retry", buf, err)
+	}
+	if items, _, _, _ := cache.Stats(); items != 1 {
+		t.Fatalf("cache items = %d, want 1 (only the successful result is cached)", items)
+	}
+}
+
+// rotatingDialer：解析出多个地址时，第 N 次拨号从第 N 个地址开始轮转；
+// 起点失败则顺序回退其余地址。
+func TestRotatingDialerSpreadsAcrossAddresses(t *testing.T) {
+	addrs := []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}, {IP: net.ParseIP("10.0.0.2")}, {IP: net.ParseIP("10.0.0.3")}}
+	lookup := func(ctx context.Context, host string) ([]net.IPAddr, error) { return addrs, nil }
+
+	var firstTried []string
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		firstTried = append(firstTried, addr)
+		return nil, fmt.Errorf("stub dial %s", addr)
+	}
+	d := rotatingDialer(dial, lookup)
+	for i := 0; i < 5; i++ {
+		_, _ = d(context.Background(), "tcp", "cdn.example:443")
+	}
+	// 每次调用会顺序试完 3 个地址；看每轮的起点应依次为 1→2→3→1→2。
+	var starts []string
+	for i := 0; i < len(firstTried); i += 3 {
+		starts = append(starts, firstTried[i])
+	}
+	want := []string{"10.0.0.1:443", "10.0.0.2:443", "10.0.0.3:443", "10.0.0.1:443", "10.0.0.2:443"}
+	for i, w := range want {
+		if starts[i] != w {
+			t.Fatalf("round %d start = %s, want %s (starts=%v)", i, starts[i], w, starts)
+		}
+	}
+}
+
+// 起点地址拨号失败时必须继续试其余地址，而不是直接把失败抛给上层。
+func TestRotatingDialerFallsThroughOnDialError(t *testing.T) {
+	addrs := []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}, {IP: net.ParseIP("10.0.0.2")}}
+	lookup := func(ctx context.Context, host string) ([]net.IPAddr, error) { return addrs, nil }
+
+	var tried []string
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		tried = append(tried, addr)
+		if strings.HasPrefix(addr, "10.0.0.1:") {
+			return nil, fmt.Errorf("refused")
+		}
+		return nil, nil // 用 (nil, nil) 表示"这一步拨通了"（调用方不校验 conn）
+	}
+	d := rotatingDialer(dial, lookup)
+	if _, err := d(context.Background(), "tcp", "cdn.example:443"); err != nil {
+		t.Fatalf("dial should succeed via fallthrough, got %v", err)
+	}
+	if len(tried) != 2 || tried[0] != "10.0.0.1:443" || tried[1] != "10.0.0.2:443" {
+		t.Fatalf("tried = %v, want [10.0.0.1:443 10.0.0.2:443]", tried)
 	}
 }
 

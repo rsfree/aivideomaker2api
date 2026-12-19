@@ -1132,6 +1132,13 @@ func isTransientMediaStatus(code int) bool {
 // 一直卡到 media_fetch_timeout（30s）—— 一次创建最多 7 个媒体项并行转存，一个卡死
 // 就把整条请求拖满 30s。对冲把这 30s 压到 hedgeDelay + 正常下载耗时（百毫秒级）。
 func (c *Client) FetchMedia(ctx context.Context, sourceURL string, budget *Budget) ([]byte, error) {
+	// 同一参考链接被重复引用是常态（36h 窗口内 71% 的引用落在复用 URL 上）：
+	// 缓存命中直接返回，完全不碰跨境 CDN 链路。
+	if c.cfg.MediaCache != nil {
+		if buf, ok := c.cfg.MediaCache.Get(sourceURL); ok {
+			return buf, nil
+		}
+	}
 	attempts := 1 + maxInt(0, c.cfg.MediaRetries)
 	var last error
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -1145,6 +1152,9 @@ func (c *Client) FetchMedia(ctx context.Context, sourceURL string, budget *Budge
 		}
 		buf, err := c.fetchMediaAttempt(ctx, sourceURL, budget, primary, secondary)
 		if err == nil {
+			if c.cfg.MediaCache != nil {
+				c.cfg.MediaCache.Put(sourceURL, buf)
+			}
 			return buf, nil
 		}
 		last = err

@@ -91,6 +91,15 @@ func main() {
 		})
 	}
 
+	// 参考文件内存缓存：跨账号共享（同一 URL 被复用时 0 网络直接命中），
+	// 有界（条目数 + 总字节 + TTL），单件 >8MiB 不缓存（参考视频不挤小图）。
+	mediaCache := upstream.NewMediaCache(
+		cfg.Upstream.MediaCacheEntries,
+		int64(cfg.Upstream.MediaCacheMaxMB)<<20,
+		cfg.Upstream.MediaCacheTTL.Get(),
+		8<<20,
+	)
+
 	// ---- 账号池 ----
 	p, err := pool.New(pool.Options{
 		AuthDir:        cfg.AuthDir,
@@ -112,6 +121,7 @@ func main() {
 			MediaRetries:       cfg.Upstream.MediaRetries,
 			MediaFetchTimeout:  cfg.Upstream.MediaFetchTimeout.Get(),
 			MediaHedgeDelay:    cfg.Upstream.MediaHedgeDelay.Get(),
+			MediaCache:         mediaCache,
 			CaptchaProbeTTL:    cfg.Upstream.CaptchaProbeTTL.Get(),
 			Minter:             minter,
 		},
