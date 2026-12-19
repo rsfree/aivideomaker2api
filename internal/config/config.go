@@ -241,7 +241,7 @@ func Default() Config {
 			RuntimeBackoff: Duration(10 * time.Second),
 		},
 		Queue:    QueueConfig{AcquireTimeout: Duration(600 * time.Second), PollInterval: Duration(10 * time.Second), WatchTimeout: Duration(3600 * time.Second)},
-		Upstream: UpstreamConfig{Timeout: Duration(120 * time.Second), ProbeTimeout: Duration(8 * time.Second), TrustEnv: true, MediaFetchTimeout: Duration(30 * time.Second), MediaHedgeDelay: Duration(2 * time.Second), MediaRehostBudget: Duration(120 * time.Second), MediaRetries: 2, RehostWorkers: 7, CaptchaProbeTTL: Duration(5 * time.Second), MediaReadTimeout: Duration(60 * time.Second), MediaCacheEntries: 128, MediaCacheMaxMB: 64, MediaCacheTTL: Duration(time.Hour)},
+		Upstream: UpstreamConfig{Timeout: Duration(120 * time.Second), ProbeTimeout: Duration(8 * time.Second), TrustEnv: true, MediaFetchTimeout: Duration(30 * time.Second), MediaHedgeDelay: Duration(2 * time.Second), MediaRehostBudget: Duration(120 * time.Second), MediaRetries: 4, RehostWorkers: 7, CaptchaProbeTTL: Duration(5 * time.Second), MediaReadTimeout: Duration(60 * time.Second), MediaCacheEntries: 128, MediaCacheMaxMB: 64, MediaCacheTTL: Duration(time.Hour)},
 		Minter:   MinterConfig{Timeout: Duration(25 * time.Second), Retries: 1, Reserve: 8},
 		Official: OfficialConfig{BaseURL: "https://aivideomaker.ai", Timeout: Duration(60 * time.Second)},
 		Pool:     PoolConfig{ProbeInterval: Duration(300 * time.Second)},
