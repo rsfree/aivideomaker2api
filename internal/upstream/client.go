@@ -1100,6 +1100,27 @@ type MediaUpload struct {
 	Height      int
 }
 
+// transportUpstreamStatus 是"上游 CDN 返回了瞬态状态码"的 Transport 标签。
+// 非空 ⇒ FetchMedia 会把它当可重试错误：立即对冲 + 外层退避重试。
+const transportUpstreamStatus = "UpstreamStatus"
+
+// isTransientMediaStatus 判断 CDN/边缘返回的状态码是否属于**瞬时故障**（值得再试）。
+//
+// 实测（2026-12-19，腾讯 EdgeOne）：参考图域名边缘回源 COS 偶发超时，10s 后回 522；
+// 同一条 URL 几秒后再拉 200。Cloudflare / EdgeOne 的 52x（521-526）、550 以及常规
+// 5xx、408、425、429 都属于这一类 —— 链接本身没问题，是边缘到源站这一跳的瞬时状态。
+// 404/403/400 等 4xx 仍是调用方素材的问题（链接不可用），不重试。
+func isTransientMediaStatus(code int) bool {
+	if code >= 500 {
+		return true
+	}
+	switch code {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return true
+	}
+	return false
+}
+
 // FetchMedia 把调用方给的**文件链接**取回内存：流式 + 硬字节上限 + 总时长预算。
 //
 // 🔴 不能用"一把读空"：一个"稳定地慢"（每 50 秒吐几个字节）的链接能一直拖着，而调用方
@@ -1143,13 +1164,16 @@ func (c *Client) FetchMedia(ctx context.Context, sourceURL string, budget *Budge
 
 // fetchMediaAttempt 是一次带对冲的下载尝试。
 //
-// 主请求在 hedgeDelay 内没有收到响应头（甚至可能还没建连）⇒ 判定它卡住了，
-// 并行发起备用请求。谁先完整成功用谁；另一路被取消。
-// 正常路径（响应头几十毫秒就回来）不会发出第二个请求。
+// 备用请求有两条触发路径（谁先到算谁）：
+//   - 主请求在 hedgeDelay 内没有收到响应头（连接卡死，见 FetchMedia 注释）；
+//   - 主请求很快收到了**瞬态状态码**（522/521/5xx，CDN 边缘回源超时）——
+//     不等定时器，立即发备用路去抢一个健康的边缘节点。
+//
+// 谁先完整成功用谁；另一路被取消。正常路径（几十毫秒内 200）不会发出第二个请求。
 //
 // 错误处理：
-//   - 决定性错误（4xx/5xx、文件过大……Transport 为空）立即返回，不等也不重试；
-//   - 传输层错误（超时、断连）：若另一路还在途就等它；否则交给外层重试循环。
+//   - 决定性错误（4xx 链接不可用、文件过大……Transport 为空）立即返回，不等也不重试；
+//   - 传输层错误 / 瞬态状态码（Transport 非空）：若另一路还在途就等它；否则交给外层重试循环。
 func (c *Client) fetchMediaAttempt(ctx context.Context, sourceURL string, budget *Budget,
 	primary, secondary *http.Client) ([]byte, error) {
 
@@ -1159,12 +1183,33 @@ func (c *Client) fetchMediaAttempt(ctx context.Context, sourceURL string, budget
 	results := make(chan fetchResult, 2)
 	var launched, finished int32
 	var hedged atomic.Bool
+	var hedgeOnce sync.Once
+	canHedge := secondary != nil && secondary != primary
 
 	// headersSeen 在主请求拿到响应头（或连接失败）时关闭 —— 它已经有回音，
-	// 不需要（也不应该）再对冲。
+	// 定时器不必再按"卡死"去对冲（但瞬态状态码仍然可以在结果循环里触发对冲）。
 	headersSeen := make(chan struct{})
 	var headersOnce sync.Once
 	signalHeaders := func() { headersOnce.Do(func() { close(headersSeen) }) }
+
+	// hedge 启动备用请求，整个 attempt 最多启动一次。
+	hedge := func(reason string) {
+		if !canHedge {
+			return
+		}
+		hedgeOnce.Do(func() {
+			hedged.Store(true)
+			atomic.AddInt32(&launched, 1)
+			if c.logf != nil {
+				c.logf("media fetch hedged (%s): %s", reason, clip(sourceURL, 120))
+			}
+			go func() {
+				buf, err := c.fetchMediaOnce(attemptCtx, sourceURL, budget, secondary, nil)
+				atomic.AddInt32(&finished, 1)
+				results <- fetchResult{buf: buf, err: err}
+			}()
+		})
+	}
 
 	atomic.AddInt32(&launched, 1)
 	go func() {
@@ -1173,11 +1218,11 @@ func (c *Client) fetchMediaAttempt(ctx context.Context, sourceURL string, budget
 		results <- fetchResult{buf: buf, err: err}
 	}()
 
-	if secondary != nil && secondary != primary && c.cfg.MediaHedgeDelay > 0 {
+	if canHedge && c.cfg.MediaHedgeDelay > 0 {
 		timer := time.AfterFunc(c.cfg.MediaHedgeDelay, func() {
 			select {
 			case <-headersSeen:
-				return // 主请求已有回音，不需要对冲
+				return // 主请求已有回音，不需要按"卡死"对冲
 			default:
 			}
 			select {
@@ -1185,17 +1230,7 @@ func (c *Client) fetchMediaAttempt(ctx context.Context, sourceURL string, budget
 				return
 			default:
 			}
-			hedged.Store(true)
-			atomic.AddInt32(&launched, 1)
-			if c.logf != nil {
-				c.logf("media fetch hedged after %s without response headers: %s",
-					c.cfg.MediaHedgeDelay, clip(sourceURL, 120))
-			}
-			go func() {
-				buf, err := c.fetchMediaOnce(attemptCtx, sourceURL, budget, secondary, nil)
-				atomic.AddInt32(&finished, 1)
-				results <- fetchResult{buf: buf, err: err}
-			}()
+			hedge(fmt.Sprintf("after %s without response headers", c.cfg.MediaHedgeDelay))
 		})
 		defer timer.Stop()
 	}
@@ -1206,7 +1241,7 @@ func (c *Client) fetchMediaAttempt(ctx context.Context, sourceURL string, budget
 		if r.err == nil {
 			cancel()
 			if hedged.Load() {
-				// 对冲救场成功 ⇒ 主客户端很可能还握着一条刚卡死的空闲连接。
+				// 对冲救场成功 ⇒ 原客户端（c.http）可能还握着一条坏的空闲连接。
 				// 清掉它的空闲连接，避免下一次请求继续复用。
 				c.http.CloseIdleConnections()
 			}
@@ -1215,9 +1250,14 @@ func (c *Client) fetchMediaAttempt(ctx context.Context, sourceURL string, budget
 		lastErr = r.err
 		ue, ok := r.err.(*apierr.UpstreamError)
 		if !ok || ue.Transport == "" {
-			// 决定性错误（链接 4xx/5xx、文件过大……）：立即返回，在途的另一路随 cancel 收掉。
+			// 决定性错误（4xx 链接不可用、文件过大……）：立即返回，在途的另一路随 cancel 收掉。
 			cancel()
 			return nil, r.err
+		}
+		// 瞬态状态码（522 等）：主路已经证明是 CDN 边缘的瞬时问题，不必等定时器，
+		// 立刻放备用路去抢一个健康边缘节点。
+		if ue.Transport == transportUpstreamStatus {
+			hedge("transient upstream status")
 		}
 		// 传输层失败：还有在途请求（对冲已发出但未返回）就等它；否则结束本次尝试。
 		if atomic.LoadInt32(&launched) <= atomic.LoadInt32(&finished) {
@@ -1258,6 +1298,17 @@ func (c *Client) fetchMediaOnce(ctx context.Context, sourceURL string, budget *B
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
+		if isTransientMediaStatus(resp.StatusCode) {
+			// 🔴 瞬时状态码 ≠ 链接不可用。实测（2026-12-19）参考图域名走腾讯 EdgeOne，
+			// 边缘回源 COS 偶发超时：同一条 URL 第一次 10.2s 后 522，几秒后再拉 40ms 200。
+			// 标成 Transport 非空 ⇒ 外层会重试、本次 attempt 会立刻对冲，而不是把任务判死。
+			return nil, &apierr.UpstreamError{
+				Procedure:  "download",
+				Message:    fmt.Sprintf("%d for %s（参考文件 CDN 瞬态错误）", resp.StatusCode, clip(sourceURL, 120)),
+				Transport:  transportUpstreamStatus,
+				HTTPStatus: resp.StatusCode,
+			}
+		}
 		return nil, apierr.NewUpstream("download",
 			fmt.Sprintf("%d for %s（参考文件链接不可用）", resp.StatusCode, clip(sourceURL, 120)), "", resp.StatusCode)
 	}

@@ -136,6 +136,9 @@ func (s *Server) submit(entry *store.Entry, plan *translate.Plan) {
 			uploaded, upErr := s.rehost(ctx, account, plan.WebParams)
 			if upErr != nil {
 				release()
+				// 这条路径以前只落盘不写日志 —— 排障时日志里只有一条 POST，
+				// 完全看不到"卡在转存"这一步（2026-12-19 排查 522 时暴露）。
+				s.log.Warn("rehost failed", "task", entry.ID, "account", account.Name, "err", upErr)
 				s.markFailed(entry.ID, upErr)
 				return
 			}

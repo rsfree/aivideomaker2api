@@ -238,6 +238,119 @@ func TestFetchMediaHealthyRequestDoesNotHedge(t *testing.T) {
 	}
 }
 
+// CDN 瞬态 522（EdgeOne 回源超时）不能当"链接不可用"判死：主路一拿到 522 就
+// 立即发备用路（不等 hedgeDelay），备用路 200 即成功。
+func TestFetchMediaHedgesImmediatelyOnTransient522(t *testing.T) {
+	var mu sync.Mutex
+	var protos []int
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		protos = append(protos, r.ProtoMajor)
+		mu.Unlock()
+		if r.ProtoMajor == 2 {
+			w.WriteHeader(522)
+			_, _ = w.Write([]byte("edge origin timeout"))
+			return
+		}
+		_, _ = w.Write([]byte("reference-image"))
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	primary := server.Client()
+	client := &Client{
+		cfg: Config{
+			MediaRetries:      0,
+			MediaFetchTimeout: 5 * time.Second,
+			// 故意设得很长：若成功靠的是定时器，本用例会拖满 5s。
+			MediaHedgeDelay: 3 * time.Second,
+		},
+		http:          primary,
+		mediaFallback: newMediaFallbackClient(primary),
+	}
+	t.Cleanup(client.Close)
+
+	start := time.Now()
+	buf, err := client.FetchMedia(context.Background(), server.URL, NewBudget(3*time.Second))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("FetchMedia: %v", err)
+	}
+	if string(buf) != "reference-image" {
+		t.Fatalf("body = %q", buf)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("elapsed = %s — a 522 must hedge immediately, not wait for hedgeDelay (3s)", elapsed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(protos) != 2 || protos[0] != 2 || protos[1] != 1 {
+		t.Fatalf("protocols = %v, want [2 1]", protos)
+	}
+}
+
+// 两条路都 522 ⇒ 外层退避重试；重试拿到 200 就成功。
+func TestFetchMediaRetriesAfterTransient522(t *testing.T) {
+	var hits int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&hits, 1) == 1 {
+			w.WriteHeader(522)
+			_, _ = w.Write([]byte("edge origin timeout"))
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	primary := server.Client()
+	client := &Client{
+		cfg: Config{
+			MediaRetries:      1,
+			MediaFetchTimeout: 2 * time.Second,
+			MediaHedgeDelay:   5 * time.Millisecond,
+		},
+		http:          primary,
+		mediaFallback: newMediaFallbackClient(primary),
+	}
+	t.Cleanup(client.Close)
+
+	buf, err := client.FetchMedia(context.Background(), server.URL, NewBudget(5*time.Second))
+	if err != nil || string(buf) != "ok" {
+		t.Fatalf("FetchMedia = %q, %v; want recovery after a transient 522", buf, err)
+	}
+}
+
+// 瞬态 522 打满所有重试后，返回的必须是**可重试类**的 UpstreamError（Transport 非空），
+// 否则上层会把它当决定性错误、对外只剩一句"链接不可用"的误导。
+func TestFetchMediaExhausted522KeepsTransientClassification(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(522)
+		_, _ = w.Write([]byte("edge origin timeout"))
+	}))
+	t.Cleanup(server.Close)
+
+	primary := server.Client()
+	client := &Client{
+		cfg: Config{
+			MediaRetries:      1,
+			MediaFetchTimeout: time.Second,
+			MediaHedgeDelay:   5 * time.Millisecond,
+		},
+		http:          primary,
+		mediaFallback: newMediaFallbackClient(primary),
+	}
+	t.Cleanup(client.Close)
+
+	_, err := client.FetchMedia(context.Background(), server.URL, NewBudget(5*time.Second))
+	ue, ok := err.(*apierr.UpstreamError)
+	if !ok || ue.HTTPStatus != 522 || ue.Transport != transportUpstreamStatus {
+		t.Fatalf("err = %#v, want UpstreamError{HTTPStatus:522, Transport:%q}", err, transportUpstreamStatus)
+	}
+}
+
 // 4xx 是决定性错误：不重试、不对冲、只请求一次。
 func TestFetchMediaDecisiveErrorSkipsRetryAndHedge(t *testing.T) {
 	var hits int32
