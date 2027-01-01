@@ -357,10 +357,27 @@ acc6----0123456789abcdef0123456789abcdef       # 只贴裸 session 值
 acc7----theme=dark; auth_session=xxxxx; lang=zh  # 整段 cookie 串
 curl '…' -H 'cookie: auth_session=xxxxx'       # 整段 curl
 {"name":"acc8","cookie":"auth_session=xxxxx"}  # 别的实例导出的 JSON
+acc9----auth_session=xxxxx----socks5h://user:pass@host:2090  # 可选第三段：专属出口代理
+{"name":"acc10","cookie":"auth_session=xxxxx","proxy_url":"socks5h://user:pass@host:2090"}
 ```
 
 会被**明确拒绝**（并说明原因）的：`邮箱----密码`、`邮箱----密码----clientId----refreshToken`
 （后者会指向 `tools/magic-import.py`）。不会入库成"永远 401"的死号。
+
+### 一号一固定出口代理与封禁自动停用
+
+多号共用宿主机单一机房 IP 会被上游批量关联封号。本服务支持给每个账号绑定独立固定出口 IP：
+
+- **池级模板（推荐）**：`config.json` 的 `upstream.proxy_template`（或环境变量 `AVM2_PROXY_TEMPLATE`），
+  例：`socks5h://avm-{name}:<代理口令>@<代理入口>:2090`。`{name}` 替换为清洗后的账号名
+  （`[A-Za-z0-9._-]`、≤40 字符）。对支持「用户名哈希固定出口」的代理池，同一用户名即固定同一出口 IP。
+- **单号覆盖**：`auths/<name>.json` 的 `proxy_url`、面板「专属出口代理」输入框或导入第三段。
+  显式 `proxy_url` 优先于 `proxy_template`。
+- **fail-closed 红线**：配了代理但代理连接失败/认证失败时直接报错，**绝不回退直连**暴露宿主机 IP；
+  同池两个账号解析出同一个代理 URL 也会拒绝入库（强制一号一出口）。
+- **观测**：面板账号列表展示脱敏代理地址（密码打码为 `redacted`）与 `Probe` 时经该代理实测的公网出口 IP（`egress_ip`）。
+- **封禁自愈**：上游返回 `The account has been banned`（提交、转存 `rehost`、周期 `Probe` 任一路径命中）
+  → 立即 `enabled=false` 落盘停用；提交链路自动换健康账号重试（上限 3 次），不再拿死号空转。
 
 ### 落盘与去重
 

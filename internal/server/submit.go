@@ -136,8 +136,19 @@ func (s *Server) submit(entry *store.Entry, plan *translate.Plan) {
 			uploaded, upErr := s.rehost(ctx, account, plan.WebParams)
 			if upErr != nil {
 				release()
-				// 这条路径以前只落盘不写日志 —— 排障时日志里只有一条 POST，
-				// 完全看不到"卡在转存"这一步（2026-12-19 排查 522 时暴露）。
+				// 以前这里只落盘不写日志也不上报池：封禁号会一直留在调度里反复接活，
+				// 每条撞上的任务直接判死（2026-12-31 / 2027-01-01 两批封号实锤暴露）。
+				// 转存只是传素材到站点 CDN，不建生成任务也不计费 ⇒ 换号重传是安全幂等的。
+				s.pool.ReportFailure(account.Name, upErr)
+				if attempt < maxQuotaSwitches && ctx.Err() == nil &&
+					(upstream.IsAccountBanned(upErr) || upstream.IsQuotaExhausted(upErr) ||
+						upstream.IsQueueFull(upErr) || upstream.IsTransportFailure(upErr)) {
+					quotaNotes = append(quotaNotes, fmt.Sprintf("%s: rehost %v", account.Name, upErr))
+					s.recordSubmitFailure(entry, "rehost", "web", upErr.Error())
+					s.log.Warn("rehost failed, switching account",
+						"task", entry.ID, "account", account.Name, "attempt", attempt+1, "err", upErr)
+					continue
+				}
 				s.log.Warn("rehost failed", "task", entry.ID, "account", account.Name, "err", upErr)
 				s.markFailed(entry.ID, upErr)
 				return
@@ -216,10 +227,11 @@ func (s *Server) submit(entry *store.Entry, plan *translate.Plan) {
 				continue
 			}
 
-			// 额度耗尽：该号已被池打上长冷却（2h 起，封顶 UTC 次日 0 点）。
+			// 额度耗尽或账号被封：该号已分别被池打上长冷却或自动停用。
 			// 本次请求换下一个号再试 —— 调用方看不到这个中间态。
 			// 其余错误保持"一次就失败"：宁可少救，不可多扣（超时可能已建任务）。
-			if upstream.IsQuotaExhausted(err) && attempt < maxQuotaSwitches && ctx.Err() == nil {
+			if (upstream.IsQuotaExhausted(err) || upstream.IsAccountBanned(err)) &&
+				attempt < maxQuotaSwitches && ctx.Err() == nil {
 				quotaNotes = append(quotaNotes, fmt.Sprintf("%s: %v", account.Name, err))
 				s.recordSubmitFailure(entry, "submit", "web", err.Error())
 				s.log.Warn("quota exhausted, switching account",

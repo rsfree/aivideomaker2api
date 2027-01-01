@@ -166,7 +166,10 @@ type UpstreamConfig struct {
 	ProbeTimeout Duration `json:"probe_timeout"`
 	TrustEnv     bool     `json:"trust_env"`
 	UserID       string   `json:"user_id"`
-	VisitorID    string   `json:"visitor_id"`
+	// ProxyTemplate 是账号未显式写 proxy_url 时使用的出口代理模板，`{name}` 替换为账号名。
+	// 留空 = 默认直连。支持 socks5/socks5h/http/https；代理连接失败不会回退直连。
+	ProxyTemplate string `json:"proxy_template,omitempty"`
+	VisitorID     string `json:"visitor_id"`
 
 	MediaFetchTimeout Duration `json:"media_fetch_timeout"`
 	MediaHedgeDelay   Duration `json:"media_hedge_delay"`
@@ -310,6 +313,7 @@ func applyEnv(cfg *Config) {
 	setStr(&cfg.Official.APIKey, "AVM_OFFICIAL_API_KEY")
 	setStr(&cfg.Minter.Key, "AVM_MINTER_KEY")
 	setStr(&cfg.Panel.Password, "AVM2_PANEL_PASSWORD")
+	setStr(&cfg.Upstream.ProxyTemplate, "AVM2_PROXY_TEMPLATE")
 
 	if raw := strings.TrimSpace(os.Getenv("AVM2_MAX_CONCURRENT")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil {

@@ -95,18 +95,22 @@
         <label for="accNote">备注</label>
         <input id="accNote" name="note" placeholder="可选">
       </div>
+      <div class="field grow">
+        <label for="accProxy">专属出口代理（可选）</label>
+        <input id="accProxy" name="proxy_url" placeholder="socks5h://…（留空走模板/直连；绝不回退直连）">
+      </div>
       <div class="field submit">
         <button class="btn primary" type="submit">保存</button>
       </div>
     </form>
 
     <details id="importBox">
-      <summary>批量导入（一行一个：<code>账号名----auth_session=…</code>）</summary>
+      <summary>批量导入（一行一个：<code>账号名----auth_session=…</code>，可选第三段 <code>----proxy_url</code>）</summary>
       <form id="importForm">
         <div class="field">
           <label for="importText">粘贴多行凭据</label>
           <textarea id="importText" name="text" rows="5" spellcheck="false"
-                    placeholder="acc3----auth_session=xxxxx&#10;acc4----auth_session=yyyyy"></textarea>
+                    placeholder="acc3----auth_session=xxxxx&#10;acc4----auth_session=yyyyy----socks5h://user:pass@host:2090"></textarea>
         </div>
         <div class="field submit">
           <button class="btn" type="submit">批量导入</button>

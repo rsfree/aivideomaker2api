@@ -65,7 +65,10 @@ func New(cfg Config) (*Client, error) {
 		return nil, errors.New("upstream client needs a session cookie (at least auth_session=...)")
 	}
 	cfg.Cookie = normalized
-	httpClient := newHTTPClient(cfg)
+	httpClient, err := newHTTPClient(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy_url: %w", err)
+	}
 	logf := cfg.Logf
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -660,6 +663,58 @@ func IsContentRejection(err error) bool {
 		}
 	}
 	return false
+}
+
+var accountBannedMarkers = []string{
+	"account has been banned",
+	"account is banned",
+	"account has been suspended",
+}
+
+// IsAccountBanned 判断失败是否为**账号被上游封禁**（区别于临时验证码/限流/cookie 失效）。
+// 封禁不会自愈：调用方应立即停用该账号并换号，不要再拿它重试。
+func IsAccountBanned(err error) bool {
+	if err == nil {
+		return false
+	}
+	blob := strings.ToLower(err.Error())
+	for _, marker := range accountBannedMarkers {
+		if strings.Contains(blob, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// FetchEgressIP 通过该账号当前的 HTTP 客户端（含其代理出口）查询公网出口 IP。
+//
+// 只用于面板/排障观测“这个号实际从哪个 IP 出去”，结果不进可达性/冷却判定；
+// 直连模式下同样可用（返回宿主机出口 IP）。
+func (c *Client) FetchEgressIP(ctx context.Context) (string, error) {
+	timeout := c.cfg.ProbeTimeout
+	if timeout <= 0 || timeout > 8*time.Second {
+		timeout = 8 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://api.ipify.org", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 128))
+	if err != nil {
+		return "", err
+	}
+	ip := strings.TrimSpace(string(body))
+	if resp.StatusCode != http.StatusOK || net.ParseIP(ip) == nil {
+		return "", fmt.Errorf("unexpected egress ip response (status=%d)", resp.StatusCode)
+	}
+	return ip, nil
 }
 
 // parameterLikeMarkers 是站点 **输入 schema 校验** 的报错特征（zod）。

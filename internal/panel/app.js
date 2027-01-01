@@ -148,6 +148,13 @@ function accountRow(acc, todayByAccount) {
             title: String(acc.visitor_id),
           })
         : null,
+      acc.proxy
+        ? el('div', {
+            class: 'muted mono',
+            text: '出口 ' + (acc.egress_ip || '待探测'),
+            title: '代理：' + String(acc.proxy) + (acc.egress_ip ? '（出口 IP：' + acc.egress_ip + '）' : '（尚未探测到出口 IP）'),
+          })
+        : el('div', { class: 'muted mono', text: '直连（未配代理）' }),
     ]),
     el('td', { dataset: { label: '状态' } }, [
       enabledBadge,
@@ -418,8 +425,9 @@ document.getElementById('addForm').addEventListener('submit', async (event) => {
   const name = document.getElementById('accName').value.trim();
   const cookie = document.getElementById('accCookie').value.trim();
   const note = document.getElementById('accNote').value.trim();
+  const proxyUrl = document.getElementById('accProxy').value.trim();
   try {
-    await api('accounts', { method: 'POST', body: { name, cookie, note } });
+    await api('accounts', { method: 'POST', body: { name, cookie, note, proxy_url: proxyUrl } });
     toast('已保存，正在探测额度');
     document.getElementById('addForm').reset();
     document.getElementById('addForm').classList.add('hidden');

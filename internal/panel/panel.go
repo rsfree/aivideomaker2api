@@ -300,9 +300,10 @@ func (p *panel) handleOverview(w http.ResponseWriter) {
 
 func (p *panel) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name   string `json:"name"`
-		Cookie string `json:"cookie"`
-		Note   string `json:"note"`
+		Name     string `json:"name"`
+		Cookie   string `json:"cookie"`
+		Note     string `json:"note"`
+		ProxyURL string `json:"proxy_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body"})
@@ -315,7 +316,7 @@ func (p *panel) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	enabled := true
 	spec := pool.Spec{
 		Name: strings.TrimSpace(body.Name), Cookie: body.Cookie,
-		Note: body.Note, Enabled: &enabled,
+		Note: body.Note, Enabled: &enabled, ProxyURL: strings.TrimSpace(body.ProxyURL),
 	}
 	if err := p.deps.Pool.Add(spec); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -370,16 +371,16 @@ func (p *panel) handleImportAccounts(w http.ResponseWriter, r *http.Request) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		name, cookie, hint := parseAccountLine(line)
+		name, cookie, proxyURL, hint := parseAccountLine(line)
 		res := result{Line: line, Name: name}
 		switch {
 		case hint != "":
 			res.Error = hint
 		case name == "" || cookie == "":
-			res.Error = "分成两段：`账号名` 与 `auth_session=...`（分隔符可用 ---- 、逗号或制表符）"
+			res.Error = "分成两段：`账号名` 与 `auth_session=...`（可选第三段 `----proxy_url`；分隔符可用 ---- 、逗号或制表符）"
 		default:
 			enabled := true
-			if err := p.deps.Pool.Add(pool.Spec{Name: name, Cookie: cookie, Enabled: &enabled}); err != nil {
+			if err := p.deps.Pool.Add(pool.Spec{Name: name, Cookie: cookie, Enabled: &enabled, ProxyURL: proxyURL}); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.OK = true
@@ -407,14 +408,23 @@ func (p *panel) handleImportAccounts(w http.ResponseWriter, r *http.Request) {
 //	acc3----auth_session=xxx          acc3, auth_session=xxx
 //	acc3\tauth_session=xxx            acc3----a=1; auth_session=xxx; b=2
 //	acc3----<40 位裸 session>          auth_session=xxx
-//	{"name":"acc3","cookie":"auth_session=xxx"}
+//	{"name":"acc3","cookie":"auth_session=xxx","proxy_url":"socks5h://…"}
+//	acc3----auth_session=xxx----socks5h://user:pass@host:port   （第三段指定专属出口代理）
 //	curl ... -H 'cookie: auth_session=xxx' ...
-func parseAccountLine(line string) (name, cookie, hint string) {
+func parseAccountLine(line string) (name, cookie, proxyURL, hint string) {
+	// 0) 可选第三段 `----proxy_url`：先把代理段摘出来交给池做严格校验（fail-closed），
+	//    前两段照旧走宽松的 cookie 解析。只认 `----` 三段且尾段含 `://` 的形状。
+	if parts := strings.Split(line, "----"); len(parts) == 3 && strings.Contains(parts[2], "://") {
+		proxyURL = strings.TrimSpace(parts[2])
+		line = strings.TrimSpace(parts[0]) + "----" + strings.TrimSpace(parts[1])
+	}
+
 	// 1) 别的实例导出的 JSON（一行一个对象）
 	if strings.HasPrefix(strings.TrimSpace(line), "{") {
 		var obj struct {
-			Name   string `json:"name"`
-			Cookie string `json:"cookie"`
+			Name     string `json:"name"`
+			Cookie   string `json:"cookie"`
+			ProxyURL string `json:"proxy_url"`
 		}
 		if err := json.Unmarshal([]byte(line), &obj); err == nil && obj.Cookie != "" {
 			if m := authSessionRe.FindStringSubmatch(obj.Cookie); m != nil {
@@ -422,10 +432,14 @@ func parseAccountLine(line string) (name, cookie, hint string) {
 				if n == "" {
 					n = deriveName(m[1])
 				}
-				return n, "auth_session=" + m[1], ""
+				p := strings.TrimSpace(obj.ProxyURL)
+				if proxyURL == "" {
+					proxyURL = p
+				}
+				return n, "auth_session=" + m[1], proxyURL, ""
 			}
 		}
-		return "", "", `JSON 里没有 auth_session（需要 {"name":"…","cookie":"auth_session=…"}）`
+		return "", "", "", `JSON 里没有 auth_session（需要 {"name":"…","cookie":"auth_session=…"}）`
 	}
 
 	// 2) 从任意位置抽出 auth_session（整段 curl / 多条 cookie 都能命中）
@@ -448,7 +462,7 @@ func parseAccountLine(line string) (name, cookie, hint string) {
 		} else {
 			name = prefix
 		}
-		return name, "auth_session=" + token, ""
+		return name, "auth_session=" + token, proxyURL, ""
 	}
 
 	// 3) `名字<分隔符><裸 session 值>`（很多人只复制 session，不带 auth_session= 前缀）
@@ -460,25 +474,25 @@ func parseAccountLine(line string) (name, cookie, hint string) {
 			if n == "" {
 				n = deriveName(rest)
 			}
-			return n, "auth_session=" + rest, ""
+			return n, "auth_session=" + rest, proxyURL, ""
 		}
 	}
 
 	// 4) 整行就是一串裸 session 值
 	trimmed := strings.TrimSpace(line)
 	if len(trimmed) >= 20 && !strings.ContainsAny(trimmed, " \t@=;-") {
-		return deriveName(trimmed), "auth_session=" + trimmed, ""
+		return deriveName(trimmed), "auth_session=" + trimmed, proxyURL, ""
 	}
 
-	// 4) 看起来是别的格式 —— 给出**具体**可执行的说法，而不是一句"格式不对"
+	// 5) 看起来是别的格式 —— 给出**具体**可执行的说法，而不是一句"格式不对"
 	if strings.Contains(line, "@") && strings.Contains(line, "----") {
 		parts := strings.Split(line, "----")
 		if len(parts) >= 5 {
-			return "", "", "这是「邮箱----密码----clientId----refreshToken」格式：请用 tools/magic-import.py 自动换会话（本站没有密码登录）"
+			return "", "", "", "这是「邮箱----密码----clientId----refreshToken」格式：请用 tools/magic-import.py 自动换会话（本站没有密码登录）"
 		}
-		return "", "", "这是「邮箱----密码」格式：本站没有密码登录，只能用 auth_session 或走魔法链接（tools/magic-import.py）"
+		return "", "", "", "这是「邮箱----密码」格式：本站没有密码登录，只能用 auth_session 或走魔法链接（tools/magic-import.py）"
 	}
-	return "", "", "没找到 auth_session。支持：账号名----auth_session=… 、只贴 session 值、整段 cookie 串、或 {\"name\":…,\"cookie\":…}"
+	return "", "", "", "没找到 auth_session。支持：账号名----auth_session=… 、只贴 session 值、整段 cookie 串、或 {\"name\":…,\"cookie\":…}"
 }
 
 // accountSep 返回这一行用的分隔符（没有则空）。

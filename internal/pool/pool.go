@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,6 +50,11 @@ type Spec struct {
 	// 缺省时由池在首次使用时生成并写回本文件（见 RotateVisitorID），
 	// 不需要人工配置；显式填写则优先使用。
 	VisitorID string `json:"visitor_id,omitempty"`
+
+	// ProxyURL 是这个号的**固定出口代理**（http/https/socks5/socks5h，可带账密）。
+	// 优先级：spec.ProxyURL > pool.Options.ProxyTemplate 模板渲染 > 直连（模板留空时）。
+	// 显式填写才会落盘到 auths/<name>.json；模板渲染的结果只在内存生效，模板后续改动可即时生效。
+	ProxyURL string `json:"proxy_url,omitempty"`
 
 	// SourcePath 是这个 spec 实际来自哪个文件（`json:"-"` 不落盘）。
 	// 账号名可以和文件名不同（历史遗留：acc1.json 里 name=prod-1），
@@ -102,6 +108,8 @@ type State struct {
 	// 若新标识下只提交了个位数就又被扣费，说明额度墙不在设备维度上 —— 继续轮换
 	// 只会持续被扣，应改为冷却。阈值见 freeLineMinFreeSubmits。
 	SubmitsSinceRotate int `json:"submits_since_rotate,omitempty"`
+	// EgressIP 是最近一次探测时经该账号 HTTP 客户端实测到的公网出口 IP（仅观测用）。
+	EgressIP string `json:"egress_ip,omitempty"`
 }
 
 // Options 是池的构造参数。
@@ -117,6 +125,9 @@ type Options struct {
 	ProbeInterval  time.Duration
 	// Upstream 是**模板**：每个账号克隆一份并把 Cookie 换掉。
 	Upstream upstream.Config
+	// ProxyTemplate 是未显式配置 proxy_url 的账号共用的代理模板，`{name}` 替换为账号名（清洗为
+	// [A-Za-z0-9._-] 后 ≤40 字符）。例：socks5h://avm-{name}:pass@137.175.102.252:2090
+	ProxyTemplate string
 }
 
 // Account 是一个账号 = 一个上游客户端 + 一把闸门 + 一份学到的状态。
@@ -127,9 +138,10 @@ type Account struct {
 	Client  *upstream.Client
 	Queue   *upstream.Queue
 
-	mu     sync.RWMutex
-	state  State
-	cookie string
+	mu       sync.RWMutex
+	state    State
+	cookie   string
+	proxyURL string // 当前生效的规范化代理 URL（内存态；空 = 直连）
 	// specPath 是这个账号凭据文件的实际路径（可能不等于 AuthDir/<name>.json）。
 	specPath string
 }
@@ -140,7 +152,10 @@ type View struct {
 	Enabled      bool   `json:"enabled"`
 	Note         string `json:"note,omitempty"`
 	CookieMasked string `json:"cookie_masked"`
-	Credits      *int   `json:"credits"`
+	// Proxy 是脱敏后的出口代理地址（口令替换为 ***，永不含密码原文），空 = 直连。
+	Proxy    string `json:"proxy,omitempty"`
+	EgressIP string `json:"egress_ip,omitempty"`
+	Credits  *int   `json:"credits"`
 	// Email/UserID 只是**展示与去重**用的身份信息，不含任何凭据。
 	Email  string `json:"email,omitempty"`
 	UserID string `json:"user_id,omitempty"`
@@ -295,8 +310,13 @@ func (p *Pool) addLocked(spec Spec) error {
 	if !cookie.HasAuthSession(cookieHeader) {
 		return fmt.Errorf("凭据里没有 %s（至少需要 auth_session=...）", cookie.AuthCookieName)
 	}
+	proxyURL, err := p.resolveProxyURL(spec.Name, spec.ProxyURL)
+	if err != nil {
+		return fmt.Errorf("代理配置无效（已拒绝入库，绝不静默直连）: %w", err)
+	}
 	cfg := p.opts.Upstream
 	cfg.Cookie = cookieHeader
+	cfg.ProxyURL = proxyURL
 	// 每号一份设备标识：站点把免费额度记在它上面，**共用默认值等于整池额度合并成一份**。
 	// 所以缺省时不是"沿用默认值"，而是**现场生成一个并立刻落盘** —— 后者才是正确缺省，
 	// 沿用默认值会让第 2 个号起就白配（生产实测：6 个号共享一个标识，全池一起 429）。
@@ -340,7 +360,7 @@ func (p *Pool) addLocked(spec Spec) error {
 	acc := &Account{
 		Name: spec.Name, Note: spec.Note, Enabled: spec.IsEnabled(),
 		Client: client, Queue: queue, cookie: cookieHeader,
-		specPath: spec.SourcePath,
+		proxyURL: proxyURL, specPath: spec.SourcePath,
 	}
 	// 把设备标识也记进 state：面板读的是 Client，但 state.json 是排障时"这个号到底
 	// 用哪个标识在跑"的唯一落盘证据。不同步会让两份数据打架（实测 state.json 里
@@ -470,6 +490,10 @@ func (p *Pool) Probe(ctx context.Context, name string) error {
 	acc.mu.Unlock()
 
 	if err != nil {
+		if upstream.IsAccountBanned(err) {
+			p.disableBannedAccount(name, err)
+			return firstErr
+		}
 		p.saveState()
 		return firstErr
 	}
@@ -513,6 +537,14 @@ func (p *Pool) Probe(ctx context.Context, name string) error {
 		acc.mu.Unlock()
 	}
 	acc.Client.InvalidateCaptchaCache()
+	// 代理出口 IP 是观测信息：查到就更新，查不到（ipify 抖动）绝不影响上面的健康判定。
+	if acc.proxyURL != "" {
+		if ip, ipErr := acc.Client.FetchEgressIP(ctx); ipErr == nil {
+			acc.mu.Lock()
+			acc.state.EgressIP = ip
+			acc.mu.Unlock()
+		}
+	}
 	p.saveState()
 	p.dropDuplicateSessions(acc)
 	return nil
@@ -576,6 +608,11 @@ func (p *Pool) dropDuplicateSessions(keep *Account) {
 // 账号失败会让一个正常号被无辜冷却。
 func (p *Pool) ReportFailure(name string, err error) {
 	if err == nil {
+		return
+	}
+	// 账号级封禁优先于一切冷却/退避逻辑：它永远不会自愈。
+	if upstream.IsAccountBanned(err) {
+		p.disableBannedAccount(name, err)
 		return
 	}
 	if upstream.IsContentRejection(err) {
@@ -659,6 +696,93 @@ func (p *Pool) ReportFailure(name string, err error) {
 	acc.state.LastError = classifyError(err)
 	acc.mu.Unlock()
 	p.saveState()
+}
+
+// disableBannedAccount 把已被上游封禁的账号立即停用并把 enabled=false 写回凭据文件。
+//
+// 背景：封禁不可自愈，池此前只走 30s 失败冷却，封禁号冷却后又被反复派单
+// （生产实测：两批账号整批封死后仍持续受理 → 后台报 banned）。
+func (p *Pool) disableBannedAccount(name string, cause error) {
+	err := p.SetEnabled(name, false)
+	acc, ok := p.Account(name)
+	if ok {
+		acc.mu.Lock()
+		acc.state.Reachable = false
+		acc.state.LastError = "账号已被上游封禁，已自动停用（" + classifyError(cause) + "）"
+		acc.mu.Unlock()
+	}
+	p.saveState()
+	if err != nil {
+		p.logf("[pool] 账号 %s 已被上游封禁，自动停用写盘失败（仅内存停用）：%v", name, err)
+		return
+	}
+	p.logf("[pool] 账号 %s 已被上游封禁 ⇒ 已自动停用（enabled=false 已落盘）", name)
+}
+
+// resolveProxyURL 计算账号生效的代理 URL 并做规范化与冲突校验。
+// 显式 proxy_url 优先于 ProxyTemplate；同池不允许两个号共用同一个代理出口 URL。
+func (p *Pool) resolveProxyURL(name, explicit string) (string, error) {
+	raw := strings.TrimSpace(explicit)
+	if raw == "" {
+		raw = renderProxyTemplate(p.opts.ProxyTemplate, name)
+	}
+	u, err := upstream.ParseProxyURL(raw)
+	if err != nil {
+		return "", err
+	}
+	if u == nil {
+		return "", nil
+	}
+	canon := u.String()
+	for otherName, other := range p.accounts {
+		if otherName != name && other.proxyURL != "" && other.proxyURL == canon {
+			return "", fmt.Errorf("代理与已有账号 %q 相同（一号必须绑一个独立出口，不能共用）", otherName)
+		}
+	}
+	return canon, nil
+}
+
+func renderProxyTemplate(tmpl, name string) string {
+	t := strings.TrimSpace(tmpl)
+	if t == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		if b.Len() >= 40 {
+			break
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	safe := strings.Trim(b.String(), ".-_")
+	if safe == "" {
+		safe = "acc"
+	}
+	return strings.ReplaceAll(t, "{name}", safe)
+}
+
+func maskProxyURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := upstream.ParseProxyURL(raw)
+	if err != nil || u == nil {
+		return "<invalid proxy url>"
+	}
+	if u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			// 用纯字母占位，避免 url.String() 把 '*' 转义成 %2A 影响可读性。
+			u.User = url.UserPassword(u.User.Username(), "redacted")
+		}
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 // ReportSuccess 清掉失败计数与冷却。
@@ -1158,7 +1282,8 @@ func (p *Pool) Snapshot() []View {
 		v := View{
 			Name: acc.Name, Enabled: acc.Enabled, Note: acc.Note,
 			CookieMasked: cookie.Mask(acc.cookie),
-			Plan:         st.Plan, Limit: st.Limit, Reachable: st.Reachable,
+			Proxy:        maskProxyURL(acc.proxyURL), EgressIP: st.EgressIP,
+			Plan: st.Plan, Limit: st.Limit, Reachable: st.Reachable,
 			LastError: st.LastError, InUse: acc.Queue.InUse(),
 			Capacity: acc.Queue.Capacity(), Queue: acc.Queue.Stats(),
 			Email: st.Email, UserID: st.UserID,
@@ -1212,6 +1337,10 @@ func (p *Pool) Add(spec Spec) error {
 			p.mu.Unlock()
 			return fmt.Errorf("这行的 cookie 与已有账号 %q 完全相同（同一个会话换个名字不能算第二个号）", name)
 		}
+	}
+	if _, err := p.resolveProxyURL(spec.Name, spec.ProxyURL); err != nil {
+		p.mu.Unlock()
+		return fmt.Errorf("代理配置无效: %w", err)
 	}
 	p.mu.Unlock()
 	if err := p.writeSpec(spec); err != nil {

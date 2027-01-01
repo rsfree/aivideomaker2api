@@ -278,23 +278,28 @@ func TestParseAccountLine(t *testing.T) {
 		{`{"name":"acc8","cookie":"auth_session=json123abc456"}`, "acc8", "auth_session=json123abc456"},
 	}
 	for _, c := range cases {
-		name, cookie, hint := parseAccountLine(c.line)
+		name, cookie, proxyURL, hint := parseAccountLine(c.line)
 		if hint != "" {
 			t.Errorf("%q => unexpected hint %q", c.line, hint)
 			continue
 		}
-		if name != c.wantName || cookie != c.wantCookie {
-			t.Errorf("%q => (%q, %q), want (%q, %q)", c.line, name, cookie, c.wantName, c.wantCookie)
+		if name != c.wantName || cookie != c.wantCookie || proxyURL != "" {
+			t.Errorf("%q => (%q, %q, %q), want (%q, %q, \"\")", c.line, name, cookie, proxyURL, c.wantName, c.wantCookie)
 		}
 	}
 
-	if _, cookie, hint := parseAccountLine("someone@outlook.com----qsbtxkbm8180886"); cookie != "" || !strings.Contains(hint, "密码登录") {
+	if n, ck, pr, _ := parseAccountLine("acc-p----auth_session=abc123def456----socks5h://u:p@127.0.0.1:2090"); n != "acc-p" ||
+		ck != "auth_session=abc123def456" || pr != "socks5h://u:p@127.0.0.1:2090" {
+		t.Errorf("3-segment proxy import parsed wrong: (%q, %q, %q)", n, ck, pr)
+	}
+
+	if _, cookie, _, hint := parseAccountLine("someone@outlook.com----qsbtxkbm8180886"); cookie != "" || !strings.Contains(hint, "密码登录") {
 		t.Errorf("email/password line must be rejected with an explanation, got cookie=%q hint=%q", cookie, hint)
 	}
-	if _, _, hint := parseAccountLine("label----a@b.com----pw----cid----M.C512_token"); !strings.Contains(hint, "magic-import") {
+	if _, _, _, hint := parseAccountLine("label----a@b.com----pw----cid----M.C512_token"); !strings.Contains(hint, "magic-import") {
 		t.Errorf("refresh-token line should point at tools/magic-import.py, got %q", hint)
 	}
-	if _, _, hint := parseAccountLine("just-one-token-x"); hint == "" {
+	if _, _, _, hint := parseAccountLine("just-one-token-x"); hint == "" {
 		t.Error("a line without auth_session must be rejected")
 	}
 }
@@ -490,4 +495,55 @@ func TestTasksFilterAndCarryInternalReason(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("status=active returned %d rows, want 1 (the queued seed task)", len(rows))
 	}
+}
+
+func TestImportAccountsWithProxy(t *testing.T) {
+	// 自建一个 logger 丢弃、MaxInFlight 固定的池，避免异步 ProbeAll 在测试结束后写 t.Log。
+	dir := t.TempDir()
+	p, err := pool.New(pool.Options{
+		AuthDir: dir, MaxInFlight: 1, AcquireTimeout: 200 * time.Millisecond,
+		Upstream: upstream.Config{BaseURL: "http://127.0.0.1:1", TrustEnv: false, ProbeTimeout: 200 * time.Millisecond},
+	}, func(string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+
+	h, _ := newPanelWithDeps(t, "", func(d *Deps) { d.Pool = p })
+	code, out := panelDo(t, h, http.MethodPost, "/panel/api/accounts/import",
+		`{"text":"px1----auth_session=abc123def456----socks5h://u1:p1@127.0.0.1:2090\npxbad----auth_session=abc123def457----ftp://127.0.0.1:21"}`)
+	if code != http.StatusOK {
+		t.Fatalf("import status = %d, out=%v", code, out)
+	}
+	if added, _ := out["added"].(float64); int(added) != 1 {
+		t.Fatalf("added = %v, want 1 (ftp line rejected), out=%v", out["added"], out)
+	}
+	results, _ := out["results"].([]any)
+	if len(results) != 2 {
+		t.Fatalf("results len = %d", len(results))
+	}
+	r0 := results[0].(map[string]any)
+	r1 := results[1].(map[string]any)
+	if r0["ok"] != true {
+		t.Errorf("px1 should succeed: %v", r0)
+	}
+	if r1["ok"] == true || r1["error"] == "" {
+		t.Errorf("pxbad with ftp proxy must fail with error: %v", r1)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "pxbad.json")); !os.IsNotExist(statErr) {
+		t.Error("rejected proxy account must not be written to disk")
+	}
+	_, ok := p.Account("px1")
+	if !ok || !strings.Contains(string(mustJSON(t, p.Snapshot())), "127.0.0.1:2090") {
+		t.Error("px1 should carry its dedicated proxy in snapshot")
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

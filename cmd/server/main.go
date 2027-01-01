@@ -109,6 +109,7 @@ func main() {
 		PollInterval:   cfg.Queue.PollInterval.Get(),
 		WatchTimeout:   cfg.Queue.WatchTimeout.Get(),
 		ProbeInterval:  cfg.Pool.ProbeInterval.Get(),
+		ProxyTemplate:  cfg.Upstream.ProxyTemplate,
 		Upstream: upstream.Config{
 			BaseURL:            cfg.BaseURL,
 			UserID:             cfg.Upstream.UserID,

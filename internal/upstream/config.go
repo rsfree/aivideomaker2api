@@ -22,8 +22,11 @@ package upstream
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -59,6 +62,11 @@ type Config struct {
 	Timeout      time.Duration
 	ProbeTimeout time.Duration
 	TrustEnv     bool
+
+	// ProxyURL 是这个账号专用的出口代理（http/https/socks5/socks5h）。
+	// 优先级：ProxyURL > TrustEnv（HTTP_PROXY 环境变量）> 直连。
+	// 只要填了就必须走它：代理连不上就返回错误，**绝不回退直连**暴露宿主机 IP。
+	ProxyURL string
 
 	SubmitRetries      int
 	SubmitRetryBackoff time.Duration
@@ -105,11 +113,38 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+// ParseProxyURL 解析并校验账号级出口代理地址。
+//
+// 支持 http / https / socks5 / socks5h；空串返回 (nil, nil) 表示不指定代理。
+// socks5h 归一化成 socks5：Go 标准库的 SOCKS5 拨号器本身就把域名交给代理解析，
+// 而 http.Transport 对 socks5 scheme 的支持最成熟（不依赖外部包）。
+func ParseProxyURL(raw string) (*url.URL, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("代理 URL 解析失败: %w", err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	case "socks5", "socks5h":
+		u.Scheme = "socks5"
+	default:
+		return nil, fmt.Errorf("不支持的代理协议 %q（仅支持 http/https/socks5/socks5h）", u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("代理 URL 缺少主机地址")
+	}
+	return u, nil
+}
+
 // newHTTPClient 建一个独立连接池的客户端。
 //
 // 每账号一个 Transport 是刻意的：账号隔离不只是凭据隔离，还包括连接池与限速影响面
 // —— 一个账号的上游抖动不应该把别人的连接占满。
-func newHTTPClient(cfg Config) *http.Client {
+func newHTTPClient(cfg Config) (*http.Client, error) {
 	transport := &http.Transport{
 		Proxy:                 nil, // trust_env=false 时必须真的不走代理（回环实测会被 HTTP_PROXY 拐走）
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -121,10 +156,17 @@ func newHTTPClient(cfg Config) *http.Client {
 		ExpectContinueTimeout: 1 * time.Second,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 	}
-	if cfg.TrustEnv {
+	if strings.TrimSpace(cfg.ProxyURL) != "" {
+		// fail-closed：配了代理就绝不静默回退直连（那会把账号流量打回宿主机真实 IP）。
+		u, err := ParseProxyURL(cfg.ProxyURL)
+		if err != nil {
+			return nil, err
+		}
+		transport.Proxy = http.ProxyURL(u)
+	} else if cfg.TrustEnv {
 		transport.Proxy = http.ProxyFromEnvironment
 	}
-	return &http.Client{Transport: transport, Timeout: cfg.Timeout}
+	return &http.Client{Transport: transport, Timeout: cfg.Timeout}, nil
 }
 
 // probeClient 是**只读探测**用的短超时客户端（出口代理的 TLS 握手实测抖到 10s+，
